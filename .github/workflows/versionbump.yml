@@ -1,0 +1,85 @@
+name: Bump version
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  releaseJob:
+    name: Create Release
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A commit tagged by hand (a major or minor release) gets no automatic patch tag on top.
+      - name: Check for an existing tag
+        id: existing
+        run: |
+          if git describe --exact-match --tags "${{ github.event.workflow_run.head_sha }}" > /dev/null 2>&1; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Calculate version
+        id: tag_version
+        if: steps.existing.outputs.tagged == 'false'
+        uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7.0.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          commit_sha: ${{ github.event.workflow_run.head_sha }}
+          default_bump: patch
+          tag_prefix: "" # this package is tagged 1.0.x (no "v"); a "v" prefix would restart at v0.0.3
+          dry_run: true
+
+      - name: Bump version and push tag
+        if: steps.existing.outputs.tagged == 'false'
+        uses: mathieudutour/github-tag-action@af99e60ce8132224b8e6ebab5023449fe256ed46 # v7.0.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          commit_sha: ${{ github.event.workflow_run.head_sha }}
+          default_bump: patch
+          tag_prefix: "" # this package is tagged 1.0.x (no "v"); a "v" prefix would restart at v0.0.3
+
+      # Write the changelog from the commits since the previous tag (already fetched by the checkout), and publish
+      # the release with the GitHub CLI that is installed on the runner.
+      - name: Create GitHub Release
+        if: steps.existing.outputs.tagged == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
+          PREVIOUS_TAG: ${{ steps.tag_version.outputs.previous_tag }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          range="$HEAD_SHA"
+          compare=""
+
+          if [ -n "$PREVIOUS_TAG" ] && git rev-parse -q --verify "refs/tags/$PREVIOUS_TAG^{commit}" > /dev/null; then
+            range="$PREVIOUS_TAG..$HEAD_SHA"
+            compare="Compare: [\`$PREVIOUS_TAG..$NEW_TAG\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$PREVIOUS_TAG..$NEW_TAG)"
+          fi
+
+          {
+            echo '### Changelog'
+            git log --format='- %ad: %s ← %h' --date=short --abbrev=8 "$range"
+            if [ -n "$compare" ]; then
+              echo
+              echo "$compare"
+            fi
+          } > "$RUNNER_TEMP/release-notes.md"
+
+          gh release create "$NEW_TAG" --repo "$GITHUB_REPOSITORY" --title "$NEW_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag

@@ -3,56 +3,31 @@
 namespace FredBradley\LaravelVersionHealthCheck;
 
 use Carbon\Carbon;
-use Carbon\CarbonInterface;
-use Illuminate\Support\Facades\Artisan;
+use FredBradley\LaravelVersionHealthCheck\Concerns\EvaluatesActiveSupport;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Spatie\Health\Checks\Check;
 use Spatie\Health\Checks\Result;
 
+/**
+ * Compares the application's Laravel version with the latest release on GitHub.
+ *
+ *  - On the latest release                                  => ok      "Up to date"
+ *  - Same major version, but a newer minor/patch is out     => ok      "Running 12.1.0"
+ *  - Older major version, still in active support           => warning "Running 11.9.0"
+ *  - Older major version, active support ends within 7 days => failed  "Running 11.9.0 (active support ends Mar 12, 2026)"
+ *  - Older major version, active support has ended          => failed  "Running 10.48.0 (active support ended Aug 6, 2024)"
+ *  - Support dates unavailable                              => warning "Running 10.48.0 (support status unknown)"
+ *  - GitHub unreachable                                     => warning
+ */
 class LaravelVersionHealthCheck extends Check
 {
-    private function getLatestLaravelVersion(): ?string
-    {
-        return Cache::remember('laravel-version-latest', Carbon::now()->addHours(6), function () {
-            $response = Http::baseUrl('https://api.github.com')
-                ->get('repos/laravel/framework/releases/latest');
+    use EvaluatesActiveSupport;
 
-            return $response->successful() ? $response->json('name') : null;
-        });
-    }
+    public const LATEST_VERSION_CACHE_KEY = 'laravel-version-latest';
 
-    private function getLaravelEndOfActiveSupport(int $version): ?CarbonInterface
-    {
-        $data = Cache::remember('laravel-end-of-active-support', Carbon::now()->addDay(), function () {
-            $response = Http::baseUrl('https://endoflife.date/api/v1/products/')
-                ->get('laravel');
-
-            return $response->successful() ? $response->json('result') : null;
-        });
-
-        if (!is_array($data) || !isset($data['releases'])) {
-            return null;
-        }
-
-        $release = collect($data['releases'])->where('name', (string) $version)->first();
-
-        if (!$release || !isset($release['eoasFrom'])) {
-            return null;
-        }
-
-        return Carbon::createFromFormat('Y-m-d', $release['eoasFrom']);
-    }
-
-    protected function getEnvironmentData(): ?array
-    {
-        Artisan::call('about', [
-            '--only' => 'Environment',
-            '--json' => true,
-        ]);
-
-        return json_decode(Artisan::output(), true);
-    }
+    public const RELEASES_CACHE_KEY = 'laravel-end-of-active-support';
 
     public function run(): Result
     {
@@ -63,42 +38,76 @@ class LaravelVersionHealthCheck extends Check
             return $result->warning('Could not fetch latest Laravel version');
         }
 
-        $envData = $this->getEnvironmentData();
-        if (!is_array($envData) || !isset($envData['environment']['laravel_version'])) {
-            return $result->warning('Could not determine current Laravel version');
-        }
-
+        // GitHub release names are prefixed with "v", e.g. "v12.0.0".
         $latestVersion = ltrim($rawLatest, 'v');
-        $currentVersion = $envData['environment']['laravel_version'];
+        $currentVersion = $this->getCurrentVersion();
+
+        $result->meta([
+            'current_version' => $currentVersion,
+            'latest_version' => $latestVersion,
+        ]);
+
         if ($latestVersion === $currentVersion) {
-            $result->shortSummary('Up to date');
-
-            return $result->ok();
+            return $result->shortSummary('Up to date')->ok();
         }
 
-        $latestMajor = (int) explode('.', $latestVersion)[0];
-        $currentMajor = (int) explode('.', $currentVersion)[0];
+        $currentMajor = $this->majorVersion($currentVersion);
 
-        if ($latestMajor !== $currentMajor) {
-            $eoas = $this->getLaravelEndOfActiveSupport($currentMajor);
-
-            if ($eoas === null) {
-                return $result->warning('Running '.$currentVersion.' (support status unknown)');
-            }
-
-            if ($eoas->isPast()) {
-                return $result->failed('No longer supported');
-            }
-
-            if ($eoas->lte(Carbon::now()->addDays(7))) {
-                return $result->failed('Active support ends '.$eoas->toFormattedDateString());
-            }
-
-            return $result->warning('Running '.$currentVersion);
+        // Minor and patch updates within the current major are not flagged.
+        if ($this->majorVersion($latestVersion) === $currentMajor) {
+            return $result->shortSummary('Running '.$currentVersion)->ok();
         }
 
-        $result->shortSummary('Running '.$currentVersion);
+        $release = collect($this->getLaravelReleases() ?? [])
+            ->firstWhere('name', (string) $currentMajor);
 
-        return $result->ok();
+        return $this->evaluateActiveSupport($result, $currentVersion, $release['eoasFrom'] ?? null);
+    }
+
+    /**
+     * The version of Laravel the application is running, e.g. "12.0.1".
+     */
+    protected function getCurrentVersion(): string
+    {
+        return app()->version();
+    }
+
+    /**
+     * The name of the latest Laravel release on GitHub (e.g. "v12.0.1"),
+     * cached for 6 hours.
+     */
+    protected function getLatestLaravelVersion(): ?string
+    {
+        return Cache::remember(self::LATEST_VERSION_CACHE_KEY, Carbon::now()->addHours(6), function (): ?string {
+            try {
+                $response = Http::baseUrl('https://api.github.com')
+                    ->accept('application/vnd.github+json')
+                    ->timeout(10)
+                    ->get('repos/laravel/framework/releases/latest');
+            } catch (ConnectionException) {
+                return null;
+            }
+
+            $name = $response->successful() ? $response->json('name') : null;
+
+            return is_string($name) && $name !== '' ? $name : null;
+        });
+    }
+
+    /**
+     * Laravel release cycles from endoflife.date, cached for a day.
+     *
+     * @return array<int, array<string, mixed>>|null
+     */
+    protected function getLaravelReleases(): ?array
+    {
+        return Cache::remember(self::RELEASES_CACHE_KEY, Carbon::now()->addDay(), function (): ?array {
+            return $this->fetchEndOfLifeReleases('laravel');
+        });
+    }
+
+    private function majorVersion(string $version): int
+    {
+        return (int) explode('.', $version)[0];
     }
 }

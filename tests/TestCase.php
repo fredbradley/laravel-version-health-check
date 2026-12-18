@@ -2,9 +2,9 @@
 
 namespace FredBradley\LaravelVersionHealthCheck\Tests;
 
+use FredBradley\LaravelVersionHealthCheck\ServiceProvider;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Spatie\Health\HealthServiceProvider;
-use FredBradley\LaravelVersionHealthCheck\ServiceProvider;
 
 class TestCase extends Orchestra
 {
