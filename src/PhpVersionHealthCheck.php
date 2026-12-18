@@ -3,34 +3,34 @@
 namespace FredBradley\LaravelVersionHealthCheck;
 
 use Carbon\Carbon;
+use FredBradley\LaravelVersionHealthCheck\Concerns\EvaluatesActiveSupport;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Spatie\Health\Checks\Check;
 use Spatie\Health\Checks\Result;
 
+/**
+ * Compares the running PHP version with release data from endoflife.date.
+ *
+ *  - On the latest release                                   => ok      "8.5"
+ *  - On the latest cycle (e.g. 8.5), but an older patch      => ok      "Running 8.5.0"
+ *  - Older cycle, still in active support                    => warning "Running 8.4.3"
+ *  - Older cycle, active support ends within 7 days          => failed  "Running 8.3.15 (active support ends Dec 31, 2025)"
+ *  - Older cycle, active support has ended                   => failed  "Running 8.2.29 (active support ended Dec 31, 2024)"
+ *  - Cycle missing from the data, or has no support date     => warning "Running 8.2.29 (support status unknown)"
+ *  - endoflife.date unreachable                              => warning
+ */
 class PhpVersionHealthCheck extends Check
 {
-    protected function getCurrentVersion(): string
-    {
-        return PHP_VERSION;
-    }
+    use EvaluatesActiveSupport;
 
-    private function getPhpReleases(): ?array
-    {
-        return Cache::remember('php-version-releases', Carbon::now()->addHours(6), function () {
-            $response = Http::baseUrl('https://endoflife.date/api/v1/products/')
-                ->get('php');
-
-            return $response->successful() ? $response->json('result.releases') : null;
-        });
-    }
+    public const RELEASES_CACHE_KEY = 'php-version-releases';
 
     public function run(): Result
     {
         $result = Result::make();
 
         $releases = $this->getPhpReleases();
-        if (!is_array($releases) || empty($releases)) {
+        if (empty($releases)) {
             return $result->warning('Could not fetch PHP release data');
         }
 
@@ -40,34 +40,41 @@ class PhpVersionHealthCheck extends Check
         // endoflife.date returns releases with the newest cycle first.
         $latestRelease = $releases[0];
 
-        if (($latestRelease['latest']['name'] ?? null) === $currentVersion) {
-            $result->shortSummary($currentCycle);
+        $result->meta([
+            'current_version' => $currentVersion,
+            'latest_version' => $latestRelease['latest']['name'] ?? '',
+        ]);
 
-            return $result->ok();
+        if (($latestRelease['latest']['name'] ?? null) === $currentVersion) {
+            return $result->shortSummary($currentCycle)->ok();
         }
 
         if (($latestRelease['name'] ?? null) === $currentCycle) {
-            $result->shortSummary('Running '.$currentVersion);
-
-            return $result->ok();
+            return $result->shortSummary('Running '.$currentVersion)->ok();
         }
 
-        $release = collect($releases)->where('name', $currentCycle)->first();
+        $release = collect($releases)->firstWhere('name', $currentCycle);
 
-        if (!$release || !isset($release['eoasFrom'])) {
-            return $result->warning('Running '.$currentVersion.' (support status unknown)');
-        }
+        return $this->evaluateActiveSupport($result, $currentVersion, $release['eoasFrom'] ?? null);
+    }
 
-        $eoas = Carbon::createFromFormat('Y-m-d', $release['eoasFrom']);
+    /**
+     * The version of PHP that is running, e.g. "8.4.3".
+     */
+    protected function getCurrentVersion(): string
+    {
+        return PHP_VERSION;
+    }
 
-        if ($eoas->isPast()) {
-            return $result->failed('No longer supported');
-        }
-
-        if ($eoas->lte(Carbon::now()->addDays(7))) {
-            return $result->failed('Active support ends '.$eoas->toFormattedDateString());
-        }
-
-        return $result->warning('Running '.$currentVersion);
+    /**
+     * PHP release cycles from endoflife.date, cached for 6 hours.
+     *
+     * @return array<int, array<string, mixed>>|null
+     */
+    protected function getPhpReleases(): ?array
+    {
+        return Cache::remember(self::RELEASES_CACHE_KEY, Carbon::now()->addHours(6), function (): ?array {
+            return $this->fetchEndOfLifeReleases('php');
+        });
     }
 }
